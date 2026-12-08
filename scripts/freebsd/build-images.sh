@@ -38,7 +38,7 @@ ufs)
 	;;
 zfs)
 	content=$(find "$dataset" -type f -exec stat -f %z {} + |
-	    awk '{s += $1} END {print s + 0}')
+	    awk '{s += $1} END {printf "%.0f\n", s}')
 	log "zfs: dataset $content bytes"
 	# makefs zfs needs more room for block pointers and padding.
 	zfs_size=$(roundup_mib $((content + content / 5 + 128 * MIB)))

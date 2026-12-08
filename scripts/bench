@@ -3,7 +3,7 @@
 #
 #   bench run --mount <target> [board..]
 #       FreeBSD target, one command: download the images (skipped when they are
-#       already there), mount them, benchmark. Targets: erofs ufs zfs ext4.
+#       already there), mount them, and benchmark.
 #       The kernel with erofs must be installed and booted already.
 #   bench list                    List the boards.
 #   bench build-image [options]   Linux host: build the images locally.
@@ -44,17 +44,18 @@ cmd_build_image() {
 	exec "$here/host/build-all.sh" "$@"
 }
 
-# Benchmark targets: erofs (the uncompressed image), ufs, zfs, ext4. Sets NORM
-# to the internal variant name.
+# Normalize the public target name to the corresponding image variant.
 norm_target() {
 	case $1 in
 	erofs|erofs-none) NORM=erofs-none ;;
-	ufs|zfs|ext4) NORM=$1 ;;
-	*) die "unknown benchmark target: $1 (use erofs, ufs, zfs or ext4)" ;;
+	erofs-lz4|erofs-lz4hc|erofs-lzma|erofs-deflate|erofs-zstd|ufs|zfs|ext4) NORM=$1 ;;
+	*) die "unknown benchmark target: $1 (available: $FS_ALL)" ;;
 	esac
 }
 
 cmd_run() {
+	local saved_verify
+	export LC_ALL=C
 	RUNS=5
 	OUT=
 	WORK=
@@ -88,7 +89,7 @@ cmd_run() {
 		*) set -- "$@" "$a" ;;
 		esac
 	done
-	[ "$want" -eq 0 ] || die "--mount needs a target: erofs, ufs, zfs or ext4"
+	[ "$want" -eq 0 ] || die "--mount needs a target"
 	while getopts n:o:w:e:s:k:p:i:Rxh o; do
 		case $o in
 		n) RUNS=$OPTARG ;;
@@ -99,7 +100,19 @@ cmd_run() {
 		k) EROFS_KO=$OPTARG ;;
 		p)
 			case $OPTARG in
-			*=*) norm_target "${OPTARG%%=*}"; PARTS="$PARTS $NORM=${OPTARG#*=}" ;;
+			*=*)
+				norm_target "${OPTARG%%=*}"
+				device=${OPTARG#*=}
+				case $device in
+				/dev/*) ;;
+				*) die "expected a /dev provider: $device" ;;
+				esac
+				case $device in
+				*[!A-Za-z0-9_./-]*) die "invalid device name: $device" ;;
+				esac
+				case " $MEASURE " in *" $NORM "*) die "duplicate target: $NORM" ;; esac
+				if [ "$IMAGE_MODE" = part ]; then MEASURE="$MEASURE $NORM"; fi
+				PARTS="$PARTS $NORM=$device" ;;
 			*) die "-p needs <target>=<device>, for example -p ufs=/dev/ada1p5" ;;
 			esac
 			;;
@@ -108,24 +121,19 @@ cmd_run() {
 		x) verify=0 ;;
 		h) cat <<USAGE
 usage: bench run --mount <target> [-n runs] [-i image dir] [-o result dir] [board..]
-Targets: erofs (the uncompressed image), ufs, zfs, ext4. A comma list or a
-repeated option selects several: --mount ufs,zfs  or  --mount ufs --mount zfs.
+Targets: erofs (alias for erofs-none), erofs-lz4, erofs-lz4hc, erofs-lzma,
+erofs-deflate, erofs-zstd, ufs, zfs, ext4. Repeat --mount or use a comma list.
 
   --mount <target>
       Fully automatic, nothing is written to any disk or partition:
-        1. the parts benchmark-images.tar.gz.01, .02, ... of the latest release
-           of imrcpan/erofs-freebsd-benchmark are downloaded into the image
-           directory, unless they, or the unpacked images, are already there;
-        2. they are unpacked into the image directory;
-        3. the image file of the target is attached read-only with mdconfig and
-           mounted; the device and the mount point are printed;
-        4. the benchmark runs on it.
-      The erofs image is mounted too, to read the file list that the other
-      targets are checked against.
+      Images are loaded from -i or fetched from the latest image release.
+      Compressed variants are downloaded individually. The benchmark verifies
+      each target against the shared dataset manifest before timing.
   -i  directory of the release parts and images, default ./benchmark-images
   -n  rounds per target and workload, default 5
   -o  result directory, default results/<time>
-  -x  skip the content verification pass
+  -x  skip the post-write/reuse verification pass (source images are always checked
+      against the manifest before any partition is overwritten)
 Other options: -e module|kernel (default kernel: erofs of the running kernel;
 module builds erofs.ko with -s <erofs-freebsd tree> or loads -k <erofs.ko>),
 -w <work dir>.
@@ -133,8 +141,10 @@ module builds erofs.ko with -s <erofs-freebsd tree> or loads -k <erofs.ko>),
 Writing the images into partitions with dd instead (the partitions are created
 by you, THEIR CONTENTS ARE DESTROYED):
   bench run -p <target>=<device> [-p ...]      download, unpack, dd, measure
-  bench run -R -p <target>=<device> [-p ...]   partitions already written:
-                                               mount them and measure
+  bench run -R -p <target>=<device> [-p ...]   mount prepared partitions and measure
+  bench run -p erofs-lz4=/dev/vtbd1 -p erofs-zstd=/dev/vtbd2 5
+Compressed runs require the bundle's benchmark-manifest.txt and benchmark-images.tsv
+in -i, or a release containing both. Zstd requires a kernel with ZSTDIO.
 USAGE
 		   exit 0 ;;
 		*) usage ;;
@@ -149,83 +159,104 @@ USAGE
 	else
 		[ -n "$PARTS" ] || die "bench run needs --mount <target> (or -p <target>=<device>); run bench run -h"
 	fi
+	case $RUNS in ''|*[!0-9]*) die "round count must be a positive integer" ;; esac
+	[ "$RUNS" -gt 0 ] || die "round count must be a positive integer"
 	boards=${*:-$BOARDS}
 	[ "$boards" = all ] && boards=$BOARDS
+	for b in $boards; do board_file "$b" >/dev/null; done
+	MEASURE=$(for v in $MEASURE; do printf '%s\n' "$v"; done | awk '!seen[$0]++' | paste -sd ' ' -)
+	[ -n "$MEASURE" ] || die "no benchmark target selected"
 
 	WORK=${WORK:-/var/tmp/erofs-bench}
 	[ -n "$OUT" ] || OUT=$here/../results/$(date +%Y%m%d-%H%M%S)
-	mkdir -p "$WORK" "$OUT"
+	mkdir -p "$WORK" "$OUT" "$IMAGES_DIR"
 	OUT=$(cd "$OUT" && pwd)
+	IMAGES_DIR=$(cd "$IMAGES_DIR" && pwd)
 	export EROFS_MODE EROFS_SRC EROFS_KO WORK
 
 	. "$here/lib/erofs_env.sh"
 	. "$here/lib/fsops.sh"
 	. "$here/lib/runner.sh"
-
-	META=$WORK/meta
-	rm -rf "$META"
-	mkdir -p "$META"
 	. "$here/lib/images.sh"
-	if [ "$IMAGE_MODE" = part ]; then
-		for t in $MEASURE; do
-			[ -n "$(part_dev "$t")" ] || die "$t needs -p $t=<device>"
-		done
-	fi
 
-	export IMAGE_MODE IMAGES_DIR
-	if [ "$IMAGE_MODE" = file ]; then
-		images_fetch "$IMAGES_DIR"
-		images_extract "$IMAGES_DIR"
-		IMAGES_DIR=$(cd "$IMAGES_DIR" && pwd)
-		for t in $MEASURE erofs-none; do
-			[ -s "$(image_file "$t")" ] || die "no image for $t in $IMAGES_DIR"
-		done
-	elif [ "$reuse" -eq 0 ]; then
-		images_fetch "$IMAGES_DIR"
-		images_extract "$IMAGES_DIR"
-		images_write "$IMAGES_DIR"
-	else
-		[ -n "$(part_dev erofs-none)" ] || die "-p erofs=<device> is needed to read the file list"
-		for w in $PARTS; do
-			[ -c "${w#*=}" ] || die "${w#*=} is not a disk device"
-		done
+	META=$(mktemp -d "$WORK/run.XXXXXXXX")
+	MNT=$META/mnt
+	IMAGE_STAGE=
+	trap 'if [ -n "$IMAGE_STAGE" ]; then rm -rf "$IMAGE_STAGE"; fi
+	    if fs_cleanup; then rm -rf "$META"; fi' EXIT
+	trap 'exit 1' INT TERM HUP
+	images_metadata
+	set -- $MEASURE
+	if [ ! -s "$META/manifest.txt" ]; then
+		if [ "$IMAGE_MODE" = part ]; then
+			[ -n "$(part_dev erofs-none)" ] || die "legacy bundle needs -p erofs=<device> to generate the manifest"
+		fi
+		case " $* " in *' erofs-none '*) ;; *) set -- "$@" erofs-none ;; esac
 	fi
-	trap fs_cleanup EXIT INT TERM HUP
+	if [ "$reuse" -eq 0 ]; then images_prepare "$@"; fi
 
-	RDBENCH=$WORK/rdbench
+	RDBENCH=$META/rdbench
 	build_rdbench "$RDBENCH" "$here"
+	case " $MEASURE $* " in *' erofs-'*) erofs_setup ;; esac
+	if [ "$IMAGE_MODE" = part ]; then images_check_parts; fi
+	if [ "$IMAGE_MODE" = part ] && [ "$reuse" -eq 0 ]; then
+		# A metadata-free legacy run gets its reference manifest from the
+		# existing erofs-none partition before that partition is overwritten.
+		# Otherwise generate/check against the prepared file images.
+		if [ -s "$META/manifest.txt" ]; then images_manifest file; else images_manifest; fi
+	else
+		images_manifest
+	fi
 
-	erofs_setup
-	images_manifest
+	images_report
 	fs_describe >"$OUT/env.txt"
-	echo "erofs_mode=$EROFS_MODE runs=$RUNS" >>"$OUT/env.txt"
-	[ -n "$EROFS_KO" ] && sha256 -q "$EROFS_KO" >>"$OUT/env.txt"
-	echo "board,workload,fs,state,run,files,bytes,secs,errors" >"$OUT/raw.csv"
+	{
+		echo "erofs_mode=$EROFS_MODE runs=$RUNS image_mode=$IMAGE_MODE reuse=$reuse"
+		echo "targets=$MEASURE"
+		echo "providers=$PARTS"
+		echo "manifest_sha256=$(sha256 -q "$META/manifest.txt")"
+		echo "verify_contents=$verify"
+		if [ "$IMAGE_MODE" = part ] && [ "$reuse" -eq 0 ]; then echo "write_preflight=manifest-verified-source-images"; fi
+		[ -z "$EROFS_KO" ] || echo "module_sha256=$(sha256 -q "$EROFS_KO")"
+	} >>"$OUT/env.txt"
+	echo "board,workload,fs,state,run,files,bytes,secs,errors,user_secs,sys_secs,status" >"$OUT/raw.csv"
 	: >"$OUT/extra.md"
 
-	if [ "$verify" -eq 1 ]; then
-		verify_all || die "content verification failed, results would be meaningless"
+	if [ "$IMAGE_MODE" = part ] && [ "$reuse" -eq 0 ]; then
+		# This safety check is mandatory even when -x skips the later recheck.
+		saved_verify=$verify
+		verify=1
+		IMAGE_MODE=file
+		if ! verify_all; then
+			IMAGE_MODE=part
+			verify=$saved_verify
+			die "source image preflight failed; partitions were not modified"
+		fi
+		IMAGE_MODE=part
+		verify=$saved_verify
+		images_write
 	fi
+	verify_all || die "preflight failed; see diagnostics for the selected target"
 
 	for b in $boards; do
 		f=$(board_file "$b")
 		log "== board $b =="
-		(
-			. "$f"
-			board_main
-		)
+		. "$f"
+		board_main
 	done
-
 	{
 		echo "# erofs read benchmark"
 		echo ""
-		echo "rounds: $RUNS, erofs mode: $EROFS_MODE"
+		echo "Rounds: $RUNS. EROFS mode: $EROFS_MODE."
+		echo "First pass follows a fresh mount. Second pass immediately repeats the workload."
 		awk -F, -f "$here/summary.awk" "$OUT/raw.csv"
 		cat "$OUT/extra.md"
 	} >"$OUT/summary.md"
 	rm -f "$OUT/extra.md"
-	log "results in $OUT (summary.md, raw.csv, env.txt)"
+	log "results in $OUT (summary.md, raw.csv, images.tsv, env.txt)"
 	cat "$OUT/summary.md"
+	[ "$(wc -l <"$OUT/raw.csv")" -gt 1 ] || die "no samples recorded for the selected boards and targets"
+	awk -F, 'NR > 1 && $12 != "ok" { bad=1 } END { exit bad }' "$OUT/raw.csv"
 }
 
 [ $# -ge 1 ] || usage

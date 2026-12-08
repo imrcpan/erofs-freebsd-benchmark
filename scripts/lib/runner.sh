@@ -1,72 +1,100 @@
 #!/bin/sh
-# Measurement loop shared by all boards.
-#
-# run_matrix <fs list> <workload name> <rdbench args>
-#
-# For every round, every variant is mounted fresh, the workload runs once on
-# the cold mount and once more on the warm mount, then the variant is
-# unmounted. Variants alternate inside a round so slow drift of the machine
-# does not favour one of them. All results go to $OUT/raw.csv.
-
-# parse_result <rdbench output line>: print "files,bytes,secs,errors".
+# Each pair measures a first pass after a fresh mount, then a repeat.
 parse_result() {
-	echo "$1" | awk '{
+	printf '%s\n' "$1" | awk '{
 		for (i = 1; i <= NF; i++) {
 			split($i, a, "=")
 			v[a[1]] = a[2]
 		}
-		printf "%s,%s,%s,%s\n", v["files"], v["bytes"], v["secs"], v["errors"]
+		printf "%s,%s,%s,%s,%s,%s\n", v["files"], v["bytes"],
+		    v["secs"], v["errors"], v["user"], v["sys"]
 	}'
 }
 
-# Run one workload on the mounted file system and append a row.
 record() {
-	board=$1 workload=$2 fs=$3 state=$4 run=$5
-	shift 5
-	line=$("$RDBENCH" -r "$DATA_ROOT" "$@") || log "warning: rdbench reported errors"
-	res=$(parse_result "$line")
-	echo "$board,$workload,$fs,$state,$run,$res" >>"$OUT/raw.csv"
-	log "board $board $workload $fs $state run $run: $line"
+	local state=$1 status=ok line res
+	shift
+	if line=$("$RDBENCH" -r "$DATA_ROOT" "$@"); then
+		res=$(parse_result "$line")
+		printf '%s\n' "$res" | awk -F, -v files="$expected_files" -v bytes="$expected_bytes" '
+		    NF != 6 || $1 != files || $2 != bytes || $3 <= 0 || $4 != "0" ||
+		    $5 !~ /^[0-9]+[.][0-9]+$/ || $6 !~ /^[0-9]+[.][0-9]+$/ {exit 1}' || status=invalid
+	else
+		res=$(parse_result "$line")
+		status=read_failed
+	fi
+	printf '%s,%s,%s,%s,%s,%s,%s\n' "$BOARD_ID" "$workload" "$variant" "$state" "$round" "$res" "$status" >>"$OUT/raw.csv"
+	log "board $BOARD_ID $workload $variant $state run $round: $status $line"
+	[ "$status" = ok ]
+}
+
+missing_sample() {
+	printf '%s,%s,%s,%s,%s,,,,,,,%s\n' "$BOARD_ID" "$workload" "$variant" "$1" "$round" "$2" >>"$OUT/raw.csv"
 }
 
 run_matrix() {
-	fslist=$1 workload=$2
+	local fslist=$1 workload=$2 variant selected= round offset schedule n
+	local expected_files expected_bytes counts
 	shift 2
-	if [ "$("$RDBENCH" -n -m "$META/manifest.txt" -r /nonexistent "$@" 2>/dev/null | awk '{split($1, a, "="); print a[2]}')" = 0 ]; then
-		case " $* " in
-		*" -w "*) ;;
-		*) log "board $BOARD_ID $workload: no files match, skipped"; return 0 ;;
-		esac
-	fi
+	for variant in $fslist; do
+		if fs_present "$variant"; then selected="$selected $variant"; fi
+	done
+	[ -n "$selected" ] || { log "board $BOARD_ID $workload skipped: no selected target"; return 0; }
+	case " $* " in
+	*' -w '*) counts=$(awk -F '\t' '{bytes += $1} END {printf "%d %.0f\n", NR, bytes}' "$META/manifest.txt") ;;
+	*) counts=$("$RDBENCH" -n -r /nonexistent "$@") || die "cannot size $workload"
+	   counts=$(printf '%s\n' "$counts" | awk '{split($1, a, "="); split($2, b, "="); print a[2], b[2]}') ;;
+	esac
+	expected_files=${counts%% *}
+	expected_bytes=${counts#* }
+	[ "$expected_files" -gt 0 ] || { log "board $BOARD_ID $workload skipped: no matching files"; return 0; }
+	n=$(printf '%s\n' $selected | wc -l)
 	round=1
-	while [ $round -le "$RUNS" ]; do
-		for fs in $fslist; do
-			if ! fs_present "$fs"; then
-				[ $round -eq 1 ] && log "$fs: not present, skipped"
+	while [ "$round" -le "$RUNS" ]; do
+		offset=$(((round - 1) % n))
+		schedule=$(printf '%s\n' $selected | awk -v offset="$offset" '
+		    {a[NR]=$0} END {for (i=0; i<NR; i++) print a[(i+offset)%NR+1]}')
+		for variant in $schedule; do
+			if ! fs_mount "$variant"; then
+				missing_sample cold mount_failed
+				missing_sample warm mount_failed
 				continue
 			fi
-			fs_mount "$fs" || { log "$fs: mount failed"; continue; }
-			record "$BOARD_ID" "$workload" "$fs" cold $round "$@"
-			record "$BOARD_ID" "$workload" "$fs" warm $round "$@"
-			fs_umount "$fs" || die "$fs: cannot unmount"
+			if record cold "$@"; then
+				record warm "$@" || true
+			else
+				missing_sample warm first_pass_failed
+			fi
+			fs_umount "$variant" || die "$variant: cannot unmount"
 		done
 		round=$((round + 1))
 	done
 }
 
-# Check that every variant returns exactly the dataset: each file is read and
-# compared with the hash in the manifest. Not timed.
+# Verify the corpus before any timed runs. The path, byte count and hash for
+# each regular file must match, and extra regular files are rejected as well.
 verify_all() {
-	bad=0
-	for fs in $FS_ALL; do
-		fs_present "$fs" || continue
-		log "verifying $fs"
-		fs_mount "$fs" || { log "$fs: mount failed"; bad=1; continue; }
-		if ! "$RDBENCH" -v -r "$DATA_ROOT" -m "$META/manifest.txt" -b 1048576 >/dev/null; then
-			log "$fs: CONTENT MISMATCH"
+	local variant bad=0
+	if [ "$verify" -eq 1 ]; then
+		LC_ALL=C sort "$META/manifest.txt" >"$META/expected"
+	fi
+	for variant in $MEASURE; do
+		if ! fs_mount "$variant"; then
+			log "$variant: could not mount for preflight"
+			[ "$variant" != erofs-zstd ] || log 'erofs-zstd requires kernel ZSTDIO support'
 			bad=1
+			continue
 		fi
-		fs_umount "$fs" || die "$fs: cannot unmount"
+		if [ "$verify" -eq 1 ]; then
+			log "verifying $variant"
+			if ! "$RDBENCH" -G "$DATA_ROOT" >"$META/observed" ||
+			    ! LC_ALL=C sort "$META/observed" >"$META/observed.sorted" ||
+			    ! cmp -s "$META/expected" "$META/observed.sorted"; then
+				log "$variant: CONTENT MISMATCH"
+				bad=1
+			fi
+		fi
+		fs_umount "$variant" || die "$variant: cannot unmount"
 	done
-	return $bad
+	return "$bad"
 }

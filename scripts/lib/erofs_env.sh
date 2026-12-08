@@ -22,7 +22,7 @@ erofs_build_module() {
 	need_cmd make
 	need_cmd cc
 	srcver=$(src_osrel "$EROFS_SRC")
-	sysver=$(uname -U)
+	sysver=$(uname -K)
 	log "erofs source __FreeBSD_version=$srcver, running system=$sysver"
 	if [ "$srcver" != "$sysver" ] && [ -z "$EROFS_FORCE" ]; then
 		die "source and running system differ; module mode needs the same version (set EROFS_FORCE=1 to override)"

@@ -20,6 +20,7 @@
 #endif
 
 #include <sys/types.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 
 #include <errno.h>
@@ -256,13 +257,22 @@ shuffle(struct ent *v, size_t n, uint64_t seed)
 	}
 }
 
+static double
+cpu_seconds(struct timeval start, struct timeval end)
+{
+	return ((double)(end.tv_sec - start.tv_sec) +
+	    (double)(end.tv_usec - start.tv_usec) * 1e-6);
+}
+
 static void
 report(uint64_t files, uint64_t bytes, double secs, unsigned errors,
-    uint64_t hash)
+    uint64_t hash, double user, double sys)
 {
 	printf("files=%" PRIu64 " bytes=%" PRIu64 " secs=%.6f mibs=%.3f "
-	    "errors=%u hash=%016" PRIx64 "\n", files, bytes, secs,
-	    secs > 0 ? (double)bytes / secs / 1048576.0 : 0.0, errors, hash);
+	       "errors=%u hash=%016" PRIx64 " user=%.6f sys=%.6f\n",
+	    files, bytes, secs,
+	    secs > 0 ? (double)bytes / secs / 1048576.0 : 0.0, errors, hash,
+	    user, sys);
 }
 
 int
@@ -276,6 +286,7 @@ main(int argc, char **argv)
 	unsigned char *buf;
 	uint64_t files = 0, bytes = 0, sum = 0, size, hash;
 	unsigned errors = 0;
+	struct rusage cpu0, cpu1;
 	double t0, t1;
 
 	while ((ch = getopt(argc, argv, "G:r:m:l:u:o:R:b:wvn")) != -1) {
@@ -326,6 +337,10 @@ main(int argc, char **argv)
 			perror("fts_open");
 			return (1);
 		}
+		if (getrusage(RUSAGE_SELF, &cpu0) != 0) {
+			perror("getrusage");
+			return (1);
+		}
 		t0 = now();
 		while ((e = fts_read(fts)) != NULL) {
 			if (e->fts_info == FTS_DNR || e->fts_info == FTS_ERR ||
@@ -344,6 +359,10 @@ main(int argc, char **argv)
 			bytes += size;
 		}
 		t1 = now();
+		if (getrusage(RUSAGE_SELF, &cpu1) != 0) {
+			perror("getrusage");
+			return (1);
+		}
 		fts_close(fts);
 		if (mpath != NULL && (files != mfiles || bytes != mbytes)) {
 			fprintf(stderr, "rdbench: walk saw %" PRIu64 " files "
@@ -351,7 +370,9 @@ main(int argc, char **argv)
 			    "%" PRIu64 "\n", files, bytes, mfiles, mbytes);
 			errors++;
 		}
-		report(files, bytes, t1 - t0, errors, 0);
+		report(files, bytes, t1 - t0, errors, 0,
+		    cpu_seconds(cpu0.ru_utime, cpu1.ru_utime),
+		    cpu_seconds(cpu0.ru_stime, cpu1.ru_stime));
 		return (errors != 0);
 	}
 
@@ -370,10 +391,14 @@ main(int argc, char **argv)
 			files++;
 			bytes += sel[i].size;
 		}
-		report(files, bytes, 0, 0, 0);
+		report(files, bytes, 0, 0, 0, 0, 0);
 		return (0);
 	}
 
+	if (getrusage(RUSAGE_SELF, &cpu0) != 0) {
+		perror("getrusage");
+		return (1);
+	}
 	t0 = now();
 	for (i = 0; i < n; i++) {
 		if (read_one(sel[i].full, buf, bs, verify, &size, &hash) != 0) {
@@ -394,6 +419,12 @@ main(int argc, char **argv)
 		sum += hash;
 	}
 	t1 = now();
-	report(files, bytes, t1 - t0, errors, verify ? sum : 0);
+	if (getrusage(RUSAGE_SELF, &cpu1) != 0) {
+		perror("getrusage");
+		return (1);
+	}
+	report(files, bytes, t1 - t0, errors, verify ? sum : 0,
+	    cpu_seconds(cpu0.ru_utime, cpu1.ru_utime),
+	    cpu_seconds(cpu0.ru_stime, cpu1.ru_stime));
 	return (errors != 0);
 }

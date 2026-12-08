@@ -12,9 +12,11 @@ MNT=${MNT:-/mnt/bench}
 IMAGE_MODE=${IMAGE_MODE:-part}
 MD_UNIT=
 DEV=
+ZFS_MOUNTED=0
 
 # fs_attach <variant>: set DEV to the device that holds the variant.
 fs_attach() {
+	local f
 	DEV=
 	MD_UNIT=
 	if [ "$IMAGE_MODE" = file ]; then
@@ -36,7 +38,7 @@ fs_detach() {
 # fs_mount <variant>: mount read-only, set DATA_ROOT to the dataset directory
 # and report where it is mounted.
 fs_mount() {
-	fs=$1
+	local fs=$1
 	mkdir -p "$MNT"
 	fs_attach "$fs" || return 1
 	case $fs in
@@ -46,6 +48,7 @@ fs_mount() {
 	zfs)
 		zpool import -o readonly=on -o cachefile=none -d "$DEV" \
 		    -R "$MNT" "$BENCH_POOL" || { fs_detach; return 1; }
+		ZFS_MOUNTED=1
 		;;
 	*) fs_detach; return 1 ;;
 	esac
@@ -57,14 +60,12 @@ fs_mount() {
 	log "$fs: $DEV mounted at $DATA_ROOT"
 }
 
-# Unmounting (or exporting the pool) drops the cached data of the file system,
-# so the next mount starts cold.
+# Each first pass starts from a fresh mount. Storage caches may persist.
 fs_umount() {
-	fs=$1
-	tries=0
+	local fs=$1 tries=0
 	while [ $tries -lt 10 ]; do
 		case $fs in
-		zfs) zpool export -f "$BENCH_POOL" 2>/dev/null && { fs_detach; return; } ;;
+		zfs) zpool export -f "$BENCH_POOL" 2>/dev/null && { ZFS_MOUNTED=0; fs_detach; return; } ;;
 		*) umount "$MNT" 2>/dev/null && { fs_detach; return; } ;;
 		esac
 		tries=$((tries + 1))
@@ -75,18 +76,20 @@ fs_umount() {
 
 # Undo a half finished run: called on exit and on signals.
 fs_cleanup() {
-	zpool list -H -o name 2>/dev/null | grep -q -x "$BENCH_POOL" &&
-	    zpool export -f "$BENCH_POOL" 2>/dev/null
-	mount | grep -q " on $MNT " && umount -f "$MNT" 2>/dev/null
-	fs_detach 2>/dev/null
-	return 0
+	if [ "$ZFS_MOUNTED" -eq 1 ]; then
+		zpool export -f "$BENCH_POOL" || return 1
+	fi
+	if mount -p | awk -v mnt="$MNT" '$2 == mnt { found=1 } END { exit !found }'; then
+		umount -f "$MNT" || return 1
+	fi
+	fs_detach
 }
 
 # True if the variant has an image to use: a file (--mount) or a partition
 # (-p), and, when --mount selected targets, the variant is one of them.
 fs_present() {
 	if [ "$IMAGE_MODE" = file ]; then
-		f=$(image_file "$1") && [ -s "$f" ] || return 1
+		[ -s "$(image_file "$1")" ] || return 1
 	else
 		[ -n "$(part_dev "$1")" ] || return 1
 	fi
@@ -104,5 +107,12 @@ fs_describe() {
 	freebsd-version -ku 2>/dev/null || true
 	sysctl -n hw.model hw.ncpu hw.physmem 2>/dev/null || true
 	sysctl vfs.read_max vfs.zfs.arc.max vfs.zfs.prefetch.disable 2>/dev/null || true
+	sysctl vfs.erofs 2>/dev/null || true
+	local bootfile
+	bootfile=$(sysctl -n kern.bootfile 2>/dev/null) || bootfile=
+	if [ -f "$bootfile" ]; then
+		echo "boot_kernel=$bootfile"
+		echo "boot_kernel_sha256=$(sha256 -q "$bootfile")"
+	fi
 	kldstat -v 2>/dev/null | grep -i -E "erofs|zfs|ext2fs" | head -n 5 || true
 }

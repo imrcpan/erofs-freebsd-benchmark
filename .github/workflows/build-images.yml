@@ -1,16 +1,16 @@
 name: build-images
 
-# Build the uncompressed erofs, ext4, ufs and zfs images of the golden image
-# dataset and publish them as a release, split into parts of at most 1 GB.
+# Build the golden image dataset in six EROFS configurations plus ext4, UFS
+# and ZFS, then publish split images, their catalog and the dataset manifest.
 #
-#   dataset       download the dataset once, so that all images share it
-#   linux-images  erofs and ext4, built on the Linux runner
-#   ufs, zfs      built with the makefs of a FreeBSD virtual machine,
-#                 one job per file system, in parallel
-#   release       pack, split and publish
+#   dataset         download once so that all images share the same dataset
+#   linux-images    build EROFS and ext4
+#   freebsd-images  build UFS and ZFS in separate FreeBSD VMs
+#   release         pack, split and publish
 #
-# Unpack the release with: cat benchmark-images.tar.gz.* | tar -xzf -
-# No cache is used anywhere and every artifact is kept for one day.
+# Base images: cat benchmark-images.tar.gz.* | tar -xzf -
+# Compressed EROFS example: cat benchmark-erofs-lz4.img.* > erofs-lz4.img
+# Each part is at most 1 GB. Artifacts are kept for one day.
 
 on:
   workflow_dispatch:
@@ -57,39 +57,117 @@ jobs:
 
   linux-images:
     needs: dataset
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
-      - name: install host tools
+      - name: free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # Ubuntu 24.04 ships erofs-utils 1.7.1, which lacks Zstandard support.
+      - uses: actions/checkout@v4
+        with:
+          repository: erofs/erofs-utils
+          ref: f36cadb5c563995ab3aa8572a60ed6b721b9557d # v1.9.4
+          path: work/erofs-utils
+          persist-credentials: false
+
+      - name: install host tools and codec libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends erofs-utils e2fsprogs
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake libtool pkg-config e2fsprogs uuid-dev zlib1g-dev \
+            liblz4-dev liblzma-dev libdeflate-dev libzstd-dev
+
+      - name: build pinned erofs-utils and check available codecs
+        working-directory: work/erofs-utils
+        run: |
+          ./autogen.sh
+          ./configure --bindir=/usr/local/bin --sbindir=/usr/local/bin \
+            --enable-lz4 --enable-lzma --with-libdeflate --with-libzstd
+          make -j "$(nproc)"
+          sudo make install
+          version=$(/usr/local/bin/mkfs.erofs -V)
+          printf '%s\n' "$version"
+          codecs=$(printf '%s\n' "$version" | awk -F ': ' '/^available compressors:/ {gsub(/,/, "", $2); print $2}')
+          for codec in lz4 lz4hc lzma deflate zstd; do
+            case " $codecs " in
+              *" $codec "*) ;;
+              *) echo "mkfs.erofs lacks $codec support" >&2; exit 1 ;;
+            esac
+          done
 
       - uses: actions/download-artifact@v4
         with:
           name: dataset
           path: work
 
-      # Root again, to keep the owners of the dataset and to read all files.
-      - name: build erofs and ext4
+      # Root keeps dataset ownership and can read all files.
+      - name: build all EROFS variants and ext4
         run: |
           sudo tar -C work -xzf work/dataset.tar.gz
           rm work/dataset.tar.gz
-          sudo scripts/host/build-images.sh -n -v "erofs-none ext4" \
-            work/dataset work/out
+          . scripts/lib/common.sh
+          sudo env "PATH=/usr/local/bin:$PATH" scripts/host/build-images.sh -n \
+            -v "$FS_EROFS ext4" work/dataset work/out
           sudo chown -R "$(id -u):$(id -g)" work/out
           ls -l work/out/img
+
+      - name: verify EROFS and ext4 image features
+        run: |
+          export LC_ALL=C
+          . scripts/lib/common.sh
+          for variant in $FS_EROFS; do
+            codec=${variant#erofs-}
+            echo "Inspecting $variant"
+            info=$(/usr/local/bin/dump.erofs -s -S "work/out/img/$variant.img")
+            printf '%s\n' "$info" | awk -v codec="$codec" '
+              /^Filesystem compr_algs:/ {
+                  sub(/^Filesystem compr_algs:[[:space:]]*/, "")
+                  algorithm = $0
+              }
+              /^Filesystem incompatible features:/ {
+                  lz4 = ($0 ~ /[[:space:]]lz4_0padding([[:space:]]|$)/)
+              }
+              /^Filesystem compressed files:/ {count = $NF}
+              END {
+                  if (count !~ /^[0-9]+$/) exit 1
+                  if (codec == "none") exit !(count == 0 && algorithm == "" && !lz4)
+                  if (count == 0) exit 1
+                  if (codec == "lz4" || codec == "lz4hc")
+                      exit !(algorithm == "lz4" || (algorithm == "" && lz4))
+                  exit !(algorithm == codec)
+              }' || { printf '%s\n' "$info" >&2; exit 1; }
+          done
+          info=$(tune2fs -l work/out/img/ext4.img)
+          printf '%s\n' "$info" | awk '
+            /^Filesystem features:/ {
+                for (i = 3; i <= NF; i++) feature[$i] = 1
+            }
+            /^Block size:/ {block_size = $NF}
+            /^Reserved block count:/ {reserved_blocks = $NF}
+            END {
+                exit !(feature["extent"] && block_size == 4096 && reserved_blocks ~ /^0$/ &&
+                    !feature["has_journal"] && !feature["64bit"] &&
+                    !feature["metadata_csum"] && !feature["orphan_file"])
+            }' || { printf '%s\n' "$info" >&2; exit 1; }
 
       - uses: actions/upload-artifact@v4
         with:
           name: image-linux
-          path: |
-            work/out/img/erofs-none.img
-            work/out/img/ext4.img
+          path: work/out/img/*.img
           retention-days: 1
           compression-level: 1
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dataset-manifest
+          path: work/out/meta/manifest.txt
+          retention-days: 1
           if-no-files-found: error
 
   freebsd-images:
@@ -125,12 +203,34 @@ jobs:
           mem: 10240
           disable-cache: true
           run: |
+            set -eu
+            export LC_ALL=C
             freebsd-version
             mkdir -p /mnt/ds
             mount -t tmpfs -o size=4g tmpfs /mnt/ds
             tar -C /mnt/ds -xzf work/dataset.tar.gz
-            sh scripts/freebsd/build-images.sh -v ${{ matrix.variant }} \
-              /mnt/ds/dataset work/${{ matrix.variant }}.img
+            variant=${{ matrix.variant }}
+            img=$(pwd)/work/$variant.img
+            sh scripts/freebsd/build-images.sh -v "$variant" /mnt/ds/dataset "$img"
+            case $variant in
+              ufs)
+                info=$(dumpfs -s "$img")
+                printf '%s\n' "$info" | awk '
+                  $1 == "magic" {ufs2 = ($3 == "(UFS2)")}
+                  $1 == "bsize" {bsize = $2}
+                  $1 == "fsize" {fsize = $2}
+                  $1 == "volname" {label = $2}
+                  END {exit !(ufs2 && bsize == 32768 && fsize == 4096 && label == "ufs")}
+                ' || { printf '%s\n' "$info" >&2; exit 1; }
+                ;;
+              zfs)
+                info=$(zdb -l "$img")
+                printf '%s\n' "$info" | grep -Eq "^[[:blank:]]*name: 'bench'[[:blank:]]*$" ||
+                  { printf '%s\n' "$info" >&2; exit 1; }
+                printf '%s\n' "$info" | grep -Eq '^[[:blank:]]*ashift: 12[[:blank:]]*$' ||
+                  { printf '%s\n' "$info" >&2; exit 1; }
+                ;;
+            esac
 
       - uses: actions/upload-artifact@v4
         with:
@@ -158,15 +258,20 @@ jobs:
           path: work/img
           merge-multiple: true
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: dataset-manifest
+          path: work/meta
+
       - name: pack and split
         run: |
           ls -l work/img
-          scripts/linux/package-images.sh work/img work/release
+          scripts/linux/package-images.sh work/img work/release work/meta/manifest.txt
 
       - uses: actions/upload-artifact@v4
         with:
           name: benchmark-images
-          path: work/release/benchmark-images.tar.gz.*
+          path: work/release/
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
@@ -177,6 +282,17 @@ jobs:
           TAG_INPUT: ${{ inputs.tag }}
         run: |
           tag=${TAG_INPUT:-images-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}}
-          gh release create "$tag" work/release/benchmark-images.tar.gz.* \
-            --title "$tag" \
-            --notes "Uncompressed erofs, ext4, ufs and zfs images of the golden image dataset. Unpack with: cat benchmark-images.tar.gz.* | tar -xzf -"
+          gh release create --title "$tag" --target "$GITHUB_SHA" --notes-file - -- "$tag" \
+            work/release/benchmark-images.tar.gz.[0-9][0-9] \
+            work/release/benchmark-erofs-*.img.[0-9][0-9] \
+            work/release/benchmark-images.tsv work/release/benchmark-manifest.txt <<'NOTES'
+          Golden image dataset with six EROFS configurations plus UFS, ZFS and ext4.
+          Each binary asset is at most 1 GB.
+
+          - Base images (uncompressed EROFS, UFS, ZFS and ext4): concatenate the numbered
+            parts and unpack with: cat benchmark-images.tar.gz.* | tar -xzf -
+          - Compressed EROFS images: concatenate the parts of each variant separately,
+            for example: cat benchmark-erofs-lz4.img.* > erofs-lz4.img
+          - benchmark-images.tsv records image sizes, SHA-256 hashes and mkfs flags.
+          - benchmark-manifest.txt records the dataset file sizes and hashes.
+          NOTES

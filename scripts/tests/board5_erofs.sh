@@ -1,35 +1,28 @@
 #!/bin/sh
-# Board 5: erofs against itself, uncompressed against every compression
-# algorithm. Same workloads as boards 1, 3 and 4, plus an image size table.
+# Compare all selected EROFS image variants on the four corpus workloads.
 BOARD_ID=5
 board_main() {
-	n=0
-	for fs in $FS_EROFS; do
-		fs_present "$fs" && n=$((n + 1))
-	done
-	if [ "$n" -lt 2 ]; then
-		log "board 5 skipped: only $n erofs variant on the disk, the release holds the uncompressed one"
-		return 0
-	fi
-	run_matrix "$FS_EROFS" golden-walk \
-	    -w -m "$META/manifest.txt" -b "$BS_LARGE"
+	case " $MEASURE " in *' erofs-'*) ;; *) log 'board 5 skipped: no EROFS target'; return 0 ;; esac
 	run_matrix "$FS_EROFS" large \
 	    -m "$META/manifest.txt" -l "$LARGE_MIN" -o seq -b "$BS_LARGE"
+	run_matrix "$FS_EROFS" small-seq \
+	    -m "$META/manifest.txt" -u "$SMALL_MAX" -o seq -b "$BS_SMALL"
 	run_matrix "$FS_EROFS" small-rand \
 	    -m "$META/manifest.txt" -u "$SMALL_MAX" -o shuffle \
 	    -R "$SHUFFLE_SEED" -b "$BS_SMALL"
-
-	# Image sizes come from the layout written on the host, if there is one.
-	[ -f "$META/layout.txt" ] || return 0
-	total=$(awk -F'\t' '{s += $1} END {print s + 0}' "$META/manifest.txt")
-	{
-		echo ""
-		echo "### board 5: erofs image sizes (dataset $total bytes)"
-		echo ""
-		echo "| variant | image bytes | ratio to dataset |"
-		echo "|---|---|---|"
-		awk -F'|' -v total="$total" '$1 ~ /^erofs-/ {
-			printf "| %s | %d | %.3f |\n", $1, $5, $5 / total
-		}' "$META/layout.txt"
-	} >>"$OUT/extra.md"
+	run_matrix "$FS_EROFS" golden-walk \
+	    -w -m "$META/manifest.txt" -b "$BS_LARGE"
+	awk -F '\t' 'FNR == NR { total += $1; next }
+	    FNR == 1 {
+	        printf "\n### Board 5 image sizes (%.0f logical bytes)\n\n", total
+	        print "| Variant | Image bytes | Image / logical bytes |"
+	        print "|---|---:|---:|"
+	    }
+	    $1 ~ /^erofs-/ {
+	        ratio = total > 0 ? sprintf("%.1f%%", 100 * $3 / total) : "unavailable"
+	        printf "| %s | %s | %s |\n", $1, $3, ratio
+	        rows++
+	    }
+	    END { if (!rows) print "| unavailable | | |" }
+	' "$META/manifest.txt" "$OUT/images.tsv" >>"$OUT/extra.md"
 }

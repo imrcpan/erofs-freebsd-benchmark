@@ -15,6 +15,7 @@ set -e
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 . "$here/lib/common.sh"
+. "$here/lib/image-catalog.sh"
 
 makefs=${MAKEFS:-}
 variants=$FS_ALL
@@ -47,24 +48,18 @@ case " $variants " in
 	[ -n "$makefs" ] && [ -x "$makefs" ] || die "makefs not found, use -m or build it with build-makefs.sh"
 	;;
 esac
-for c in mkfs.erofs mkfs.ext4 truncate dd tar du; do need_cmd "$c"; done
-[ "$nodisk" -eq 1 ] || need_cmd sgdisk
+for fs in $variants; do
+	case $fs in
+	erofs-*) need_cmd mkfs.erofs ;;
+	ext4)    need_cmd mkfs.ext4; need_cmd truncate ;;
+	esac
+done
+if [ "$nodisk" -ne 1 ]; then
+	for c in sgdisk truncate dd tar; do need_cmd "$c"; done
+fi
 
 MIB=1048576
 META_MIB=16
-# Extra settings for the erofs variants. Compression levels are the defaults
-# of mkfs.erofs unless noted; keep them here so that they are documented.
-erofs_opts() {
-	case $1 in
-	erofs-none)    echo "" ;;
-	erofs-lz4)     echo "-zlz4" ;;
-	erofs-lz4hc)   echo "-zlz4hc,level=9" ;;
-	erofs-lzma)    echo "-zlzma,level=6" ;;
-	erofs-deflate) echo "-zdeflate,level=1" ;;
-	erofs-zstd)    echo "-zzstd,level=3" ;;
-	esac
-}
-
 filebytes() { stat -c %s "$1"; }
 roundup_mib() { echo $((($1 + MIB - 1) / MIB * MIB)); }
 
@@ -73,7 +68,7 @@ build_rdbench "$rdbench" "$here"
 
 log "creating manifest"
 "$rdbench" -G "$dataset" >"$out/meta/manifest.txt" || die "manifest failed"
-content=$(awk -F'\t' '{s += $1} END {print s + 0}' "$out/meta/manifest.txt")
+content=$(awk -F'\t' '{s += $1} END {printf "%.0f\n", s}' "$out/meta/manifest.txt")
 nfiles=$(wc -l <"$out/meta/manifest.txt")
 log "dataset: $nfiles files, $content bytes"
 
@@ -84,31 +79,23 @@ zfs_size=$(roundup_mib $((content + content / 5 + 128 * MIB)))
 
 for fs in $variants; do
 	img=$out/img/$fs.img
-	[ -s "$img" ] && { log "$fs: image exists, reusing"; continue; }
 	log "$fs: building image"
 	rm -f "$img"
+	# The catalog contains whitespace-separated flags with no path operands.
+	opts=$(image_mkfs_options "$fs" "$zfs_size")
+	# shellcheck disable=SC2086
+	set -- $opts
 	case $fs in
 	erofs-*)
-		# shellcheck disable=SC2046
-		mkfs.erofs -T0 --quiet $(erofs_opts "$fs") "$img" "$dataset" ||
-		    die "mkfs.erofs failed for $fs"
+		mkfs.erofs "$@" "$img" "$dataset" || die "mkfs.erofs failed for $fs"
 		;;
-	ufs)
-		"$makefs" -t ffs -o version=2,bsize=32768,fsize=4096,label=ufs \
-		    -b 3% -f 5% "$img" "$dataset" || die "makefs ffs failed"
-		;;
-	zfs)
-		"$makefs" -t zfs -s "$zfs_size" \
-		    -o poolname="$BENCH_POOL",rootpath=/,ashift=12 \
-		    "$img" "$dataset" || die "makefs zfs failed"
+	ufs|zfs)
+		"$makefs" "$@" "$img" "$dataset" || die "makefs failed for $fs"
 		;;
 	ext4)
 		# FreeBSD ext2fs reads ext4 extents but not 64bit or metadata_csum.
 		truncate -s "$fixed" "$img"
-		mkfs.ext4 -F -q -t ext4 -b 4096 -m 0 \
-		    -O ^has_journal,^64bit,^metadata_csum,^orphan_file \
-		    -E root_owner=0:0 -d "$dataset" "$img" ||
-		    die "mkfs.ext4 failed"
+		mkfs.ext4 "$@" "$dataset" "$img" || die "mkfs.ext4 failed"
 		;;
 	esac
 done
