@@ -2,12 +2,13 @@
 # Common helpers shared by host (Linux) and target (FreeBSD) scripts.
 # POSIX sh only, so that it runs unmodified on both systems.
 
-# Filesystem variants. The first group is the uncompressed cross-filesystem
-# comparison, the second group is the erofs-only compression comparison.
-# Each name is also the GPT label of the partition holding its image.
+# Keep filesystem variant order stable: build-images.sh uses FS_ALL to lay out
+# image partitions, and external tools may rely on the existing order.
 FS_CROSS="erofs-none ufs zfs ext4"
 FS_EROFS="erofs-none erofs-lz4 erofs-lz4hc erofs-lzma erofs-deflate erofs-zstd"
 FS_ALL="erofs-none erofs-lz4 erofs-lz4hc erofs-lzma erofs-deflate erofs-zstd ufs zfs ext4"
+# Human-facing comparison order is independent of image/GPT layout order.
+REPORT_FS="ufs zfs ext4 erofs-none erofs-lz4 erofs-lz4hc erofs-lzma erofs-deflate erofs-zstd"
 
 log() {
 	printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2

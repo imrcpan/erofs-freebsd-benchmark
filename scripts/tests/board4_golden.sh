@@ -4,6 +4,6 @@
 # file. Directory lookups are part of the measurement.
 BOARD_ID=4
 board_main() {
-	run_matrix "$FS_CROSS" golden-walk \
+	run_matrix "$FS_ALL" golden-walk \
 	    -w -m "$META/manifest.txt" -b "$BS_LARGE"
 }

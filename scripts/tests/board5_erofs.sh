@@ -1,28 +1,35 @@
 #!/bin/sh
-# Compare all selected EROFS image variants on the four corpus workloads.
+# Board 5: report selected image footprints; timed read workloads live in Boards 1-4.
 BOARD_ID=5
 board_main() {
-	case " $MEASURE " in *' erofs-'*) ;; *) log 'board 5 skipped: no EROFS target'; return 0 ;; esac
-	run_matrix "$FS_EROFS" large \
-	    -m "$META/manifest.txt" -l "$LARGE_MIN" -o seq -b "$BS_LARGE"
-	run_matrix "$FS_EROFS" small-seq \
-	    -m "$META/manifest.txt" -u "$SMALL_MAX" -o seq -b "$BS_SMALL"
-	run_matrix "$FS_EROFS" small-rand \
-	    -m "$META/manifest.txt" -u "$SMALL_MAX" -o shuffle \
-	    -R "$SHUFFLE_SEED" -b "$BS_SMALL"
-	run_matrix "$FS_EROFS" golden-walk \
-	    -w -m "$META/manifest.txt" -b "$BS_LARGE"
-	awk -F '\t' 'FNR == NR { total += $1; next }
-	    FNR == 1 {
-	        printf "\n### Board 5 image sizes (%.0f logical bytes)\n\n", total
-	        print "| Variant | Image bytes | Image / logical bytes |"
-	        print "|---|---:|---:|"
-	    }
-	    $1 ~ /^erofs-/ {
-	        ratio = total > 0 ? sprintf("%.1f%%", 100 * $3 / total) : "unavailable"
-	        printf "| %s | %s | %s |\n", $1, $3, ratio
-	        rows++
-	    }
-	    END { if (!rows) print "| unavailable | | |" }
+	[ -n "$MEASURE" ] || { log 'board 5 skipped: no selected target'; return 0; }
+	awk -F '\t' -v fs_all="$REPORT_FS" -v selected_fs="$MEASURE" '
+		FNR == NR { logical += $1; next }
+		FNR == 1 { next }
+		{
+			seen[$1] = 1
+			image_bytes[$1] = $3
+		}
+		END {
+			count = split(fs_all, variants, " ")
+			nselected = split(selected_fs, selected, " ")
+			for (j = 1; j <= nselected; j++) selected_set[selected[j]] = 1
+			print "## Image Footprint\n"
+			print "| Filesystem | Image Bytes | Image / Logical Data |"
+			print "|---|---:|---:|"
+			for (i = 1; i <= count; i++) {
+				v = variants[i]
+				if (!(v in selected_set)) {
+					printf "| %s | Not selected | - |\n", v
+					continue
+				}
+				if (!(v in seen)) {
+					printf "| %s | n/a | - |\n", v
+					continue
+				}
+				ratio = logical > 0 ? sprintf("%.1f%%", 100 * image_bytes[v] / logical) : "n/a"
+				printf "| %s | %.0f | %s |\n", v, image_bytes[v], ratio
+			}
+		}
 	' "$META/manifest.txt" "$OUT/images.tsv" >>"$OUT/extra.md"
 }

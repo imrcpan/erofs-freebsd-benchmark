@@ -3,7 +3,7 @@
 # same for every file system and every run.
 BOARD_ID=3
 board_main() {
-	run_matrix "$FS_CROSS" small-rand \
+	run_matrix "$FS_ALL" small-rand \
 	    -m "$META/manifest.txt" -u "$SMALL_MAX" -o shuffle \
 	    -R "$SHUFFLE_SEED" -b "$BS_SMALL"
 }

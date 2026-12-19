@@ -33,11 +33,11 @@ board_file() {
 }
 
 cmd_list() {
-	echo "1  large file sequential read        (erofs ufs zfs ext4, uncompressed)"
-	echo "2  small files, sorted order         (erofs ufs zfs ext4, uncompressed)"
-	echo "3  small files, random order         (erofs ufs zfs ext4, uncompressed)"
-	echo "4  golden image full tree read       (erofs ufs zfs ext4, uncompressed)"
-	echo "5  erofs compression algorithms      (erofs none lz4 lz4hc lzma deflate zstd)"
+	echo "1  large-file sequential read (all selected filesystems)"
+	echo "2  small-file sequential read (all selected filesystems)"
+	echo "3  small-file shuffled-order read (all selected filesystems)"
+	echo "4  complete tree walk and read (all selected filesystems)"
+	echo "5  image footprint and logical-size ratio (non-timed metric)"
 }
 
 cmd_build_image() {
@@ -56,7 +56,7 @@ norm_target() {
 cmd_run() {
 	local saved_verify
 	export LC_ALL=C
-	RUNS=5
+	RUNS=9
 	OUT=
 	WORK=
 	# The kernel with erofs is installed and booted beforehand
@@ -64,6 +64,12 @@ cmd_run() {
 	EROFS_MODE=kernel
 	EROFS_SRC=
 	EROFS_KO=
+	COLD_RESET_COMMAND=
+	COLD_RESET_CONFIGURED=0
+	IO_DEVICE=
+	IO_FILE=
+	COLD_RESET_CHECKSUM=none
+	COLD_RESET_NONCE=none
 	verify=1
 	PARTS=
 	IMAGES_DIR=./benchmark-images
@@ -78,8 +84,12 @@ cmd_run() {
 		if [ "$want" -eq 1 ]; then
 			want=0
 			for t in $(echo "$a" | tr ',' ' '); do
-				norm_target "$t"
-				MEASURE="$MEASURE $NORM"
+				if [ "$t" = all ]; then
+					MEASURE="$MEASURE $FS_ALL"
+				else
+					norm_target "$t"
+					MEASURE="$MEASURE $NORM"
+				fi
 			done
 			continue
 		fi
@@ -90,7 +100,7 @@ cmd_run() {
 		esac
 	done
 	[ "$want" -eq 0 ] || die "--mount needs a target"
-	while getopts n:o:w:e:s:k:p:i:Rxh o; do
+	while getopts n:o:w:e:s:k:p:i:C:D:Rxh o; do
 		case $o in
 		n) RUNS=$OPTARG ;;
 		o) OUT=$OPTARG ;;
@@ -117,21 +127,36 @@ cmd_run() {
 			esac
 			;;
 		i) IMAGES_DIR=$OPTARG ;;
+		C) [ -n "$OPTARG" ] || die "-C needs a command"; COLD_RESET_COMMAND=$OPTARG ;;
+		D) case $OPTARG in ''|*[!A-Za-z0-9_]*|[0-9]*) die "-D needs a device name such as da0" ;; esac
+		   IO_DEVICE=$OPTARG ;;
 		R) reuse=1 ;;
 		x) verify=0 ;;
 		h) cat <<USAGE
-usage: bench run --mount <target> [-n runs] [-i image dir] [-o result dir] [board..]
-Targets: erofs (alias for erofs-none), erofs-lz4, erofs-lz4hc, erofs-lzma,
-erofs-deflate, erofs-zstd, ufs, zfs, ext4. Repeat --mount or use a comma list.
+usage: bench run --mount <target> [-n runs] [-i image dir] [-o result dir] [-C command] [-D disk] [board..]
+Targets: all (all nine variants), erofs (alias for erofs-none), erofs-lz4,
+erofs-lz4hc, erofs-lzma, erofs-deflate, erofs-zstd, ufs, zfs, ext4.
+Repeat --mount or use a comma list.
 
   --mount <target>
-      Fully automatic, nothing is written to any disk or partition:
+      Read-only image mounts; no partition writes.
       Images are loaded from -i or fetched from the latest image release.
       Compressed variants are downloaded individually. The benchmark verifies
       each target against the shared dataset manifest before timing.
   -i  directory of the release parts and images, default ./benchmark-images
-  -n  rounds per target and workload, default 5
+  -n  rounds per metric and target, default 9 (balances all nine target positions)
   -o  result directory, default results/<time>
+  -D  optional dedicated FreeBSD disk name (e.g. da0); sample cumulative
+      iostat -Ix reads outside each pass. See device.csv; includes other traffic.
+  -C  guest-side sh command (user-owned adapter) run after preflight/unmount,
+      before each first pass. It receives BENCHMARK_FS, BENCHMARK_METRIC,
+      BENCHMARK_ROUND, BENCHMARK_IMAGE, BENCHMARK_DEVICE, BENCHMARK_IMAGE_MODE,
+      BENCHMARK_MOUNTPOINT, BENCHMARK_TARGET_ID, BENCHMARK_RUN_NONCE and
+      BENCHMARK_EXPECTED_SHA256. Stdout must contain a matching receipt with
+      target_id, run_nonce, image SHA, timestamp and a nonempty comma-separated
+      scope in canonical token order (e.g. backing-file only).
+      Scope must stay identical across this run; it is a declaration, not independently verified.
+      Without -C, first pass is fresh-mount only and no cold measurement is claimed.
   -x  skip the post-write/reuse verification pass (source images are always checked
       against the manifest before any partition is overwritten)
 Other options: -e module|kernel (default kernel: erofs of the running kernel;
@@ -163,21 +188,39 @@ USAGE
 	[ "$RUNS" -gt 0 ] || die "round count must be a positive integer"
 	boards=${*:-$BOARDS}
 	[ "$boards" = all ] && boards=$BOARDS
-	for b in $boards; do board_file "$b" >/dev/null; done
+	unique_boards=
+	for b in $boards; do
+		board_file "$b" >/dev/null
+		case " $unique_boards " in *" $b "*) die "duplicate board: $b" ;; esac
+		unique_boards="$unique_boards $b"
+	done
+	boards=${unique_boards# }
 	MEASURE=$(for v in $MEASURE; do printf '%s\n' "$v"; done | awk '!seen[$0]++' | paste -sd ' ' -)
 	[ -n "$MEASURE" ] || die "no benchmark target selected"
+	if [ -n "$COLD_RESET_COMMAND" ]; then
+		COLD_RESET_CONFIGURED=1
+		COLD_RESET_CHECKSUM=$(printf '%s' "$COLD_RESET_COMMAND" | cksum | awk '{print $1 ":" $2}')
+	fi
 
 	WORK=${WORK:-/var/tmp/erofs-bench}
 	[ -n "$OUT" ] || OUT=$here/../results/$(date +%Y%m%d-%H%M%S)
 	mkdir -p "$WORK" "$OUT" "$IMAGES_DIR"
 	OUT=$(cd "$OUT" && pwd)
 	IMAGES_DIR=$(cd "$IMAGES_DIR" && pwd)
+	if [ "$COLD_RESET_CONFIGURED" -eq 1 ]; then
+		COLD_RESET_NONCE=$(uuidgen) || die "cannot generate receipt run id"
+	fi
 	export EROFS_MODE EROFS_SRC EROFS_KO WORK
 
 	. "$here/lib/erofs_env.sh"
 	. "$here/lib/fsops.sh"
 	. "$here/lib/runner.sh"
 	. "$here/lib/images.sh"
+	if [ -n "$IO_DEVICE" ]; then
+		device_read_kib >/dev/null || die "cannot read iostat counters for $IO_DEVICE"
+		IO_FILE=$OUT/device.csv
+	fi
+	[ ! -e "$OUT/raw.csv" ] || die "use a new result directory: $OUT already has raw.csv"
 
 	META=$(mktemp -d "$WORK/run.XXXXXXXX")
 	MNT=$META/mnt
@@ -213,14 +256,33 @@ USAGE
 	{
 		echo "erofs_mode=$EROFS_MODE runs=$RUNS image_mode=$IMAGE_MODE reuse=$reuse"
 		echo "targets=$MEASURE"
+		echo "boards=$boards verify_contents=$verify"
+		echo "io_device=${IO_DEVICE:-none}"
+		echo "reader_sha256=$(sha256 -q "$RDBENCH")"
 		echo "providers=$PARTS"
 		echo "manifest_sha256=$(sha256 -q "$META/manifest.txt")"
-		echo "verify_contents=$verify"
+		echo "large_min_bytes=$LARGE_MIN"
+		echo "small_max_exclusive_bytes=$SMALL_MAX"
+		echo "large_block_bytes=$BS_LARGE"
+		echo "small_block_bytes=$BS_SMALL"
+		echo "shuffle_seed=$SHUFFLE_SEED"
+		if [ "$COLD_RESET_CONFIGURED" -eq 1 ]; then
+			echo "cold_reset=receipt-protocol-v2; state=cold-hook-declared; physical-cache-state-not-independently-proven"
+			echo "cold_reset_run_nonce=$COLD_RESET_NONCE"
+			echo "cold_reset_command_cksum=$COLD_RESET_CHECKSUM (POSIX cksum; not cryptographic)"
+			if [ -f "$COLD_RESET_COMMAND" ]; then echo "cold_reset_adapter_sha256=$(sha256 -q "$COLD_RESET_COMMAND")"; fi
+			echo "cold_reset_receipts=$OUT/cache-reset/$COLD_RESET_NONCE/"
+		else
+			echo "cold_reset=not-configured; first-pass-is-fresh-mount-only"
+		fi
 		if [ "$IMAGE_MODE" = part ] && [ "$reuse" -eq 0 ]; then echo "write_preflight=manifest-verified-source-images"; fi
 		[ -z "$EROFS_KO" ] || echo "module_sha256=$(sha256 -q "$EROFS_KO")"
 	} >>"$OUT/env.txt"
 	echo "board,workload,fs,state,run,files,bytes,secs,errors,user_secs,sys_secs,status" >"$OUT/raw.csv"
 	: >"$OUT/extra.md"
+	if [ -n "$IO_FILE" ]; then
+		echo 'board,workload,fs,state,run,device,before_kib,after_kib' >"$IO_FILE"
+	fi
 
 	if [ "$IMAGE_MODE" = part ] && [ "$reuse" -eq 0 ]; then
 		# This safety check is mandatory even when -x skips the later recheck.
@@ -244,18 +306,26 @@ USAGE
 		. "$f"
 		board_main
 	done
+	COLD_RESET_SCOPE=none
+	if [ "$COLD_RESET_CONFIGURED" -eq 1 ] && [ -s "$OUT/cache-reset/$COLD_RESET_NONCE/scope" ]; then
+		COLD_RESET_SCOPE=$(awk 'NR == 1 { print; exit }' "$OUT/cache-reset/$COLD_RESET_NONCE/scope") || die "cannot read cache-reset scope"
+		echo "cold_reset_scope=$COLD_RESET_SCOPE" >>"$OUT/env.txt"
+	fi
 	{
-		echo "# erofs read benchmark"
-		echo ""
-		echo "Rounds: $RUNS. EROFS mode: $EROFS_MODE."
-		echo "First pass follows a fresh mount. Second pass immediately repeats the workload."
-		awk -F, -f "$here/summary.awk" "$OUT/raw.csv"
+		awk -F, -v fs_all="$REPORT_FS" -v selected_fs="$MEASURE" \
+		    -v runs="$RUNS" -v boards="$boards" -v mode="$IMAGE_MODE" -v verify="$verify" \
+		    -v seed="$SHUFFLE_SEED" -v io_file="$IO_FILE" -v io_device="$IO_DEVICE" \
+		    -v cold_reset_configured="$COLD_RESET_CONFIGURED" \
+		    -v cold_reset_scope="$COLD_RESET_SCOPE" \
+		    -f "$here/summary.awk" "$OUT/raw.csv" || die "invalid benchmark input"
 		cat "$OUT/extra.md"
 	} >"$OUT/summary.md"
 	rm -f "$OUT/extra.md"
-	log "results in $OUT (summary.md, raw.csv, images.tsv, env.txt)"
+	log "results in $OUT (summary.md, raw.csv, images.tsv, env.txt, cache-reset receipts/log if enabled)"
 	cat "$OUT/summary.md"
-	[ "$(wc -l <"$OUT/raw.csv")" -gt 1 ] || die "no samples recorded for the selected boards and targets"
+	if [ "$(wc -l <"$OUT/raw.csv")" -le 1 ] && ! grep -q "^## Image Footprint$" "$OUT/summary.md"; then
+		die "no samples or non-timed metrics recorded for the selected boards and targets"
+	fi
 	awk -F, 'NR > 1 && $12 != "ok" { bad=1 } END { exit bad }' "$OUT/raw.csv"
 }
 
